@@ -53,6 +53,43 @@ test('the local app runs the example and asks questions when details are missing
   assert.match((await invalid.json()).error, /review categories/);
 });
 
+test('hosted routes admit only the sandbox owner or Microsoft work members', async (t) => {
+  const sandbox = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const owner = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+  const microsoft = '72f988bf-86f1-41af-91ab-2d7cd011db47';
+  const colleague = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
+  const server = createApp({ appService: true, sandboxPrincipal: `${sandbox}/${owner}` }).listen(0, '127.0.0.1');
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const identity = (tenant, user, upn, acct) => Buffer.from(JSON.stringify({
+    auth_typ: 'aad',
+    claims: Object.entries({
+      'http://schemas.microsoft.com/identity/claims/tenantid': tenant,
+      'http://schemas.microsoft.com/identity/claims/objectidentifier': user,
+      'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn': upn,
+      acct,
+    }).map(([typ, val]) => ({ typ, val })),
+  })).toString('base64');
+
+  for (const [label, principal, status] of [
+    ['signed out', null, 401],
+    ['malformed principal', Buffer.from('{"auth_typ":"aad","claims":[null]}').toString('base64'), 401],
+    ['sandbox owner', identity(sandbox, owner), 200],
+    ['sandbox peer with matching suffix', identity(sandbox, colleague, 'staff@microsoft.com', '0'), 403],
+    ['Microsoft work member', identity(microsoft, colleague, 'staff@microsoft.com', '0'), 200],
+    ['Microsoft tenant guest', identity(microsoft, colleague, 'staff@microsoft.com', '1'), 403],
+    ['Microsoft account without membership claim', identity(microsoft, colleague, 'staff@microsoft.com'), 403],
+    ['Microsoft member with another domain', identity(microsoft, colleague, 'staff@example.com', '0'), 403],
+  ]) {
+    for (const path of ['/', '/api/config']) {
+      const response = await fetch(base + path, { headers: principal ? { 'x-ms-client-principal': principal } : {} });
+      assert.equal(response.status, status, `${label} at ${path}`);
+      await response.text();
+    }
+  }
+});
+
 test('Learn searches for each workload using public terms and keeps official docs only', async () => {
   for (const [service, workload] of [['Azure AI Search', 'rag'], ['Azure AI Document Intelligence', 'documents']]) {
     const brief = readBrief({

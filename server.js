@@ -13,6 +13,9 @@ const assets = new Map([
 ]);
 const order = ['high', 'medium', 'low', 'question'];
 const maxBytes = 64 * 1024;
+const microsoftTenant = '72f988bf-86f1-41af-91ab-2d7cd011db47';
+const guid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const principalPattern = new RegExp(`^${guid}/${guid}$`, 'i');
 const headers = {
   'cache-control': 'no-store',
   'content-security-policy': "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'",
@@ -28,6 +31,30 @@ function send(res, status, contentType, body) {
 
 function json(res, status, body) {
   send(res, status, 'application/json; charset=utf-8', JSON.stringify(body));
+}
+
+function requireAppServiceUser(encoded, sandboxPrincipal) {
+  const signInRequired = () => new ReviewError(401, 'Sign in through Azure App Service Authentication to use this workspace.');
+  if (typeof encoded !== 'string') throw signInRequired();
+  let identity;
+  try {
+    identity = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+  } catch {
+    throw signInRequired();
+  }
+  if (identity?.auth_typ !== 'aad' || !Array.isArray(identity.claims)) throw signInRequired();
+
+  const claim = (...types) => identity.claims.find((entry) =>
+    types.includes(entry?.typ) && typeof entry.val === 'string')?.val;
+  const tenant = claim('tid', 'http://schemas.microsoft.com/identity/claims/tenantid')?.toLowerCase();
+  const user = claim('oid', 'http://schemas.microsoft.com/identity/claims/objectidentifier')?.toLowerCase();
+  if (!principalPattern.test(`${tenant}/${user}`)) throw signInRequired();
+  if (`${tenant}/${user}` === sandboxPrincipal) return;
+
+  // The domain narrows access only after Entra confirms corporate tenant membership.
+  const upn = claim('upn', 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn');
+  if (tenant === microsoftTenant && claim('acct') === '0' && /^[^@\s]+@microsoft\.com$/i.test(upn ?? '')) return;
+  throw new ReviewError(403, 'Use your @microsoft.com work account or the authorized sandbox account.');
 }
 
 async function readJson(req) {
@@ -51,7 +78,11 @@ async function readJson(req) {
   }
 }
 
-export function createApp({ mode = 'local', deployment = null, review, appService = false } = {}) {
+export function createApp({ mode = 'local', deployment = null, review, appService = false, sandboxPrincipal = '' } = {}) {
+  if (appService && !principalPattern.test(sandboxPrincipal)) {
+    throw new Error('Set REVIEW_SANDBOX_PRINCIPAL to <sandbox-tenant-id>/<authorized-user-object-id>.');
+  }
+  const allowedSandboxPrincipal = sandboxPrincipal.toLowerCase();
   const config = {
     mode, deployment, rubric: rubric.map(({ id, label, source }) =>
       mode === 'local' ? { id, label, source } : { id, label }),
@@ -60,8 +91,8 @@ export function createApp({ mode = 'local', deployment = null, review, appServic
   return createServer(async (req, res) => {
     const path = req.url.split('?')[0];
     try {
-      if (appService && path.startsWith('/api/') && !req.headers['x-ms-client-principal-id']) {
-        throw new ReviewError(401, 'Sign in through Azure App Service Authentication to use this workspace.');
+      if (appService && (assets.has(path) || path.startsWith('/api/'))) {
+        requireAppServiceUser(req.headers['x-ms-client-principal'], allowedSandboxPrincipal);
       }
       if (!appService && !/^(?:127\.0\.0\.1|localhost)(?::\d+)?$/.test(req.headers.host ?? '')) {
         throw new ReviewError(403, 'Use the local app address.');
@@ -105,6 +136,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const host = appService ? '0.0.0.0' : '127.0.0.1';
     createApp({
       mode, appService, deployment: foundry?.deployment, review: foundry && foundryReviewer(foundry),
+      sandboxPrincipal: process.env.REVIEW_SANDBOX_PRINCIPAL,
     }).on('error', (error) => {
       console.error(`Cannot start the workspace: ${error.code ?? 'server error'}.`);
       process.exitCode = 1;
